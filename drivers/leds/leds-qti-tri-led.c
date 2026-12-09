@@ -24,6 +24,7 @@
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
 #include <linux/regmap.h>
+#include <linux/string.h>
 #include <linux/types.h>
 
 #define TRILED_REG_TYPE			0x04
@@ -75,6 +76,8 @@ struct qpnp_tri_led_chip {
 	struct device		*dev;
 	struct regmap		*regmap;
 	struct qpnp_led_dev	*leds;
+	struct qpnp_led_dev	white;
+	bool			white_registered;
 	struct nvmem_device	*pbs_nvmem;
 	struct mutex		bus_lock;
 	int			num_leds;
@@ -403,6 +406,76 @@ static const struct attribute *breath_attrs[] = {
 	NULL
 };
 
+/*
+ * Some Xiaomi sm6150 devices (e.g. surya) wire a single white notification
+ * LED to tri-led source 0. The device tree may expose that source as "red"
+ * in order to keep the RGB nodes that MIUI expects, but the generic
+ * Lineage/AOSP lights HAL only looks for charging/left/white nodes. On top
+ * of that, ueventd only grants the "system" user write access to the
+ * delay_on/delay_off nodes of those names.
+ *
+ * Register an extra "white" LED class device that aliases the physical
+ * notification LED, so notifications work on AOSP while MIUI keeps using
+ * the red/green/blue nodes.
+ */
+static int qpnp_tri_led_register_white_alias(struct qpnp_tri_led_chip *chip)
+{
+	struct qpnp_led_dev *src, *led = &chip->white;
+	int rc, i;
+
+	if (chip->num_leds < 1)
+		return 0;
+
+	/* Respect a real "white" LED already described in the device tree. */
+	for (i = 0; i < chip->num_leds; i++) {
+		if (chip->leds[i].cdev.name &&
+				!strcmp(chip->leds[i].cdev.name, "white"))
+			return 0;
+	}
+
+	src = &chip->leds[0];
+
+	mutex_init(&led->lock);
+	led->chip = src->chip;
+	led->id = src->id;
+	led->pwm_dev = src->pwm_dev;
+	led->pwm_setting = src->pwm_setting;
+	led->default_trigger = src->default_trigger;
+	led->label = "white";
+	led->led_setting.brightness = LED_OFF;
+	led->blinking = false;
+	led->breathing = false;
+
+	led->cdev.name = "white";
+	led->cdev.max_brightness = LED_FULL;
+	led->cdev.brightness_set_blocking = qpnp_tri_led_set_brightness;
+	led->cdev.brightness_get = qpnp_tri_led_get_brightness;
+	led->cdev.blink_set = qpnp_tri_led_set_blink;
+	led->cdev.default_trigger = led->default_trigger;
+	led->cdev.brightness = LED_OFF;
+	led->cdev.flags |= LED_KEEP_TRIGGER;
+
+	rc = devm_led_classdev_register(chip->dev, &led->cdev);
+	if (rc < 0) {
+		dev_warn(chip->dev, "Failed to register white LED alias, rc=%d\n",
+				rc);
+		mutex_destroy(&led->lock);
+		return rc;
+	}
+
+	chip->white_registered = true;
+
+	if (pwm_get_output_type_supported(led->pwm_dev) & PWM_OUTPUT_MODULATED) {
+		rc = sysfs_create_files(&led->cdev.dev->kobj, breath_attrs);
+		if (rc < 0)
+			dev_warn(chip->dev,
+				"Create breath file for white led failed, rc=%d\n",
+				rc);
+	}
+
+	return 0;
+}
+
 static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
 {
 	struct qpnp_led_dev *led;
@@ -438,6 +511,8 @@ static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
 			}
 		}
 	}
+
+	qpnp_tri_led_register_white_alias(chip);
 
 	return 0;
 
@@ -626,6 +701,10 @@ static int qpnp_tri_led_remove(struct platform_device *pdev)
 	for (i = 0; i < chip->num_leds; i++) {
 		sysfs_remove_files(&chip->leds[i].cdev.dev->kobj, breath_attrs);
 		mutex_destroy(&chip->leds[i].lock);
+	}
+	if (chip->white_registered) {
+		sysfs_remove_files(&chip->white.cdev.dev->kobj, breath_attrs);
+		mutex_destroy(&chip->white.lock);
 	}
 	dev_set_drvdata(chip->dev, NULL);
 	return 0;
