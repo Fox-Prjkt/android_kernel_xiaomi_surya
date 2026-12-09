@@ -70,6 +70,12 @@ struct qpnp_led_dev {
 	u8			id;
 	bool			blinking;
 	bool			breathing;
+	/*
+	 * Set for an alias that has no hardware of its own: all operations are
+	 * forwarded to this device so that a single channel is never driven by
+	 * two independent state machines.
+	 */
+	struct qpnp_led_dev	*alias_of;
 };
 
 struct qpnp_tri_led_chip {
@@ -85,6 +91,20 @@ struct qpnp_tri_led_chip {
 	u8			subtype;
 	u8			bitmap;
 };
+
+/*
+ * Resolve the device that actually owns the hardware. Alias class devices
+ * (e.g. "white" for a single tri-led source) must always operate on their
+ * target, otherwise both nodes end up writing the same channel from separate
+ * cached states and can fight over it.
+ */
+static struct qpnp_led_dev *qpnp_tri_led_owner(struct led_classdev *led_cdev)
+{
+	struct qpnp_led_dev *led =
+		container_of(led_cdev, struct qpnp_led_dev, cdev);
+
+	return led->alias_of ? led->alias_of : led;
+}
 
 static int qpnp_tri_led_read(struct qpnp_tri_led_chip *chip, u16 addr, u8 *val)
 {
@@ -362,8 +382,7 @@ static ssize_t breath_show(struct device *dev, struct device_attribute *attr,
 							char *buf)
 {
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
-	struct qpnp_led_dev *led =
-		container_of(led_cdev, struct qpnp_led_dev, cdev);
+	struct qpnp_led_dev *led = qpnp_tri_led_owner(led_cdev);
 
 	return snprintf(buf, PAGE_SIZE, "%d\n", led->led_setting.breath);
 }
@@ -374,14 +393,13 @@ static ssize_t breath_store(struct device *dev, struct device_attribute *attr,
 	int rc;
 	bool breath;
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
-	struct qpnp_led_dev *led =
-		container_of(led_cdev, struct qpnp_led_dev, cdev);
+	struct qpnp_led_dev *led = qpnp_tri_led_owner(led_cdev);
 
 	rc = kstrtobool(buf, &breath);
 	if (rc < 0)
 		return rc;
 
-	cancel_work_sync(&led_cdev->set_brightness_work);
+	cancel_work_sync(&led->cdev.set_brightness_work);
 
 	mutex_lock(&led->lock);
 	if (led->breathing == breath)
@@ -418,6 +436,48 @@ static const struct attribute *breath_attrs[] = {
  * notification LED, so notifications work on AOSP while MIUI keeps using
  * the red/green/blue nodes.
  */
+static void qpnp_tri_led_alias_set_brightness(struct led_classdev *led_cdev,
+		enum led_brightness brightness)
+{
+	struct qpnp_led_dev *led =
+		container_of(led_cdev, struct qpnp_led_dev, cdev);
+	struct qpnp_led_dev *target = led->alias_of;
+
+	if (WARN_ON(!target))
+		return;
+
+	/*
+	 * Route through the real device so that both nodes share a single
+	 * cached state and a single (coalescing) brightness work item. This
+	 * avoids two async writes racing on the same hardware channel.
+	 */
+	led_set_brightness(&target->cdev, brightness);
+}
+
+static enum led_brightness qpnp_tri_led_alias_get_brightness(
+		struct led_classdev *led_cdev)
+{
+	struct qpnp_led_dev *led =
+		container_of(led_cdev, struct qpnp_led_dev, cdev);
+
+	return led->alias_of ? led->alias_of->cdev.brightness : LED_OFF;
+}
+
+static int qpnp_tri_led_alias_set_blink(struct led_classdev *led_cdev,
+		unsigned long *on_ms, unsigned long *off_ms)
+{
+	struct qpnp_led_dev *led =
+		container_of(led_cdev, struct qpnp_led_dev, cdev);
+	struct qpnp_led_dev *target = led->alias_of;
+
+	if (WARN_ON(!target))
+		return -EINVAL;
+
+	led_blink_set(&target->cdev, on_ms, off_ms);
+
+	return 0;
+}
+
 static int qpnp_tri_led_register_white_alias(struct qpnp_tri_led_chip *chip)
 {
 	struct qpnp_led_dev *src, *led = &chip->white;
@@ -435,37 +495,28 @@ static int qpnp_tri_led_register_white_alias(struct qpnp_tri_led_chip *chip)
 
 	src = &chip->leds[0];
 
-	mutex_init(&led->lock);
 	led->chip = src->chip;
 	led->id = src->id;
-	led->pwm_dev = src->pwm_dev;
-	led->pwm_setting = src->pwm_setting;
-	led->default_trigger = src->default_trigger;
 	led->label = "white";
-	led->led_setting.brightness = LED_OFF;
-	led->blinking = false;
-	led->breathing = false;
+	led->alias_of = src;
 
 	led->cdev.name = "white";
 	led->cdev.max_brightness = LED_FULL;
-	led->cdev.brightness_set_blocking = qpnp_tri_led_set_brightness;
-	led->cdev.brightness_get = qpnp_tri_led_get_brightness;
-	led->cdev.blink_set = qpnp_tri_led_set_blink;
-	led->cdev.default_trigger = led->default_trigger;
 	led->cdev.brightness = LED_OFF;
-	led->cdev.flags |= LED_KEEP_TRIGGER;
+	led->cdev.brightness_set = qpnp_tri_led_alias_set_brightness;
+	led->cdev.brightness_get = qpnp_tri_led_alias_get_brightness;
+	led->cdev.blink_set = qpnp_tri_led_alias_set_blink;
 
 	rc = devm_led_classdev_register(chip->dev, &led->cdev);
 	if (rc < 0) {
 		dev_warn(chip->dev, "Failed to register white LED alias, rc=%d\n",
 				rc);
-		mutex_destroy(&led->lock);
 		return rc;
 	}
 
 	chip->white_registered = true;
 
-	if (pwm_get_output_type_supported(led->pwm_dev) & PWM_OUTPUT_MODULATED) {
+	if (pwm_get_output_type_supported(src->pwm_dev) & PWM_OUTPUT_MODULATED) {
 		rc = sysfs_create_files(&led->cdev.dev->kobj, breath_attrs);
 		if (rc < 0)
 			dev_warn(chip->dev,
@@ -702,10 +753,8 @@ static int qpnp_tri_led_remove(struct platform_device *pdev)
 		sysfs_remove_files(&chip->leds[i].cdev.dev->kobj, breath_attrs);
 		mutex_destroy(&chip->leds[i].lock);
 	}
-	if (chip->white_registered) {
+	if (chip->white_registered)
 		sysfs_remove_files(&chip->white.cdev.dev->kobj, breath_attrs);
-		mutex_destroy(&chip->white.lock);
-	}
 	dev_set_drvdata(chip->dev, NULL);
 	return 0;
 }
