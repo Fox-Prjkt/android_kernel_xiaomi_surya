@@ -308,12 +308,14 @@ static int qpnp_tri_led_set_brightness(struct led_classdev *led_cdev,
 	if (brightness > LED_FULL)
 		brightness = LED_FULL;
 
-	if (brightness == led->led_setting.brightness &&
-			!led->blinking && !led->breathing) {
-		mutex_unlock(&led->lock);
-		return 0;
-	}
-
+	/*
+	 * Always re-program the hardware, even when the requested value
+	 * matches the cached one. Two class devices can drive the same source
+	 * (the physical LED and its "white" alias), so the cached state is not
+	 * a reliable indication of what the PMIC is actually doing. Forcing
+	 * the write also lets the periodic battery-light updates restore the
+	 * LED if a previous conflicting write left the channel off.
+	 */
 	led->led_setting.brightness = brightness;
 	if (!!brightness)
 		led->led_setting.off_ms = 0;
@@ -436,7 +438,7 @@ static const struct attribute *breath_attrs[] = {
  * notification LED, so notifications work on AOSP while MIUI keeps using
  * the red/green/blue nodes.
  */
-static void qpnp_tri_led_alias_set_brightness(struct led_classdev *led_cdev,
+static int qpnp_tri_led_alias_set_brightness(struct led_classdev *led_cdev,
 		enum led_brightness brightness)
 {
 	struct qpnp_led_dev *led =
@@ -444,14 +446,19 @@ static void qpnp_tri_led_alias_set_brightness(struct led_classdev *led_cdev,
 	struct qpnp_led_dev *target = led->alias_of;
 
 	if (WARN_ON(!target))
-		return;
+		return -EINVAL;
 
 	/*
-	 * Route through the real device so that both nodes share a single
-	 * cached state and a single (coalescing) brightness work item. This
-	 * avoids two async writes racing on the same hardware channel.
+	 * Apply the request straight to the device that owns the hardware.
+	 * Going back through led_set_brightness() makes the LED core consult
+	 * its own per-classdev software-blink state first: if the channel is
+	 * still flagged as blinking, the new value is parked in
+	 * new_blink_brightness and the pending work can stop the blink and
+	 * program LED_OFF instead, leaving the hardware dark while the node
+	 * reports the new brightness. The alias is a blocking callback, so it
+	 * already runs in process context and can take the target's lock.
 	 */
-	led_set_brightness(&target->cdev, brightness);
+	return qpnp_tri_led_set_brightness(&target->cdev, brightness);
 }
 
 static enum led_brightness qpnp_tri_led_alias_get_brightness(
@@ -473,9 +480,12 @@ static int qpnp_tri_led_alias_set_blink(struct led_classdev *led_cdev,
 	if (WARN_ON(!target))
 		return -EINVAL;
 
-	led_blink_set(&target->cdev, on_ms, off_ms);
-
-	return 0;
+	/*
+	 * Program the shared channel directly for the same reason as above:
+	 * the alias must never leave the real device's software-blink state
+	 * in charge of the hardware.
+	 */
+	return qpnp_tri_led_set_blink(&target->cdev, on_ms, off_ms);
 }
 
 static int qpnp_tri_led_register_white_alias(struct qpnp_tri_led_chip *chip)
@@ -503,7 +513,7 @@ static int qpnp_tri_led_register_white_alias(struct qpnp_tri_led_chip *chip)
 	led->cdev.name = "white";
 	led->cdev.max_brightness = LED_FULL;
 	led->cdev.brightness = LED_OFF;
-	led->cdev.brightness_set = qpnp_tri_led_alias_set_brightness;
+	led->cdev.brightness_set_blocking = qpnp_tri_led_alias_set_brightness;
 	led->cdev.brightness_get = qpnp_tri_led_alias_get_brightness;
 	led->cdev.blink_set = qpnp_tri_led_alias_set_blink;
 
